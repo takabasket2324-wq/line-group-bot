@@ -136,6 +136,20 @@ check("Googleの見え方も診断→同じ案内", menuReply("Googleの見え�
 check("SNS→X・note", menuReply("SNS") === SNS_TEXT && SNS_TEXT.includes("https://x.com/uepon__06") && SNS_TEXT.includes("https://note.com/lively_fox2840"));
 check("よくある質問→答え", menuReply(" よくある質問 ") === FAQ_TEXT);
 check("ほかの文は null", menuReply("診断") === null && menuReply("SNSやってますか") === null);
+// 12/19 上田さんが「sns」で送って外れた件：そろえてから比べる
+for (const t of ["sns", "ＳＮＳ", "Sns", " SNS ", "S N S", "SNS？", "SNS!", "エスエヌエス"]) {
+  check(`「${t}」→SNSの返事`, menuReply(t) === SNS_TEXT);
+}
+for (const t of ["よくある質問？", "よくある 質問", "FAQ", "faq", "ＦＡＱ", "質問"]) {
+  check(`「${t}」→よくある質問の返事`, menuReply(t) === FAQ_TEXT);
+}
+for (const t of ["Google診断", "google診断", "Ｇｏｏｇｌｅ診断", "グーグル診断", "Googleの見え方", "グーグルの見え方診断", "MEO診断", "meo", "ＭＥＯ"]) {
+  check(`「${t}」→Googleの見え方診断の案内`, menuReply(t) === MEO_GUIDE);
+}
+for (const t of ["診断 SUSHI KAGUYA 心斎橋", "診断 Google", "診断 MEO", "SNSで集客したい", "質問があります", "MEOって何？"]) {
+  check(`「${t}」→メニューの返事にしない`, menuReply(t) === null);
+}
+check("「診断」「診断 シフト」は作業診断のまま（メニューより先）", isWorkdiagStart("診断") && isWorkdiagStart("診断 シフト"));
 check("案内に免責と無料", MEO_GUIDE.includes("※検索順位を保証するものではありません。") && MEO_GUIDE.includes("（無料）"));
 check("MEOの後ろの1行", WORKDIAG_HINT === "毎日の手作業の診断をしたい時は「診断」とだけ送ってください。");
 
