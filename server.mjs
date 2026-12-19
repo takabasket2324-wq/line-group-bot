@@ -10,7 +10,12 @@ import dotenv from "dotenv";
 import { join, dirname } from "path";
 import { generateReply, pingClaude } from "./lib/ai.mjs";
 import { createSelftest, publicView } from "./lib/selftest.mjs";
-import { fetchSystemPrompt, fetchKnowledge, fetchHistory, appendHistory, appendDiagnosisLead, recordConsultContact } from "./lib/sheets.mjs";
+import { fetchSystemPrompt, fetchKnowledge, fetchHistory, appendHistory, appendDiagnosisLead, recordConsultContact, appendWorkLead } from "./lib/sheets.mjs";
+import {
+  isWorkdiagStart, startWorkdiag, getWorkdiag, clearWorkdiag, advance, questionMessage,
+  summarize, consumeWorkdiagQuota, sampleResultMessage, WORKDIAG_LIMIT_TEXT,
+} from "./lib/workdiag.mjs";
+import { menuReply, WORKDIAG_HINT } from "./lib/menu.mjs";
 import { runDiagnosis } from "./lib/diagnose.mjs";
 import { consumeDiagQuota, getDiagUsage, DIAG_USER_DAILY_LIMIT } from "./lib/ratelimit.mjs";
 import {
@@ -63,6 +68,7 @@ app.get("/health", (req, res) => {
 const selftest = createSelftest({
   line: client,
   runDiagnosis,
+  workdiagSample: sampleResultMessage,
   readSheet: fetchSystemPrompt,
   pingClaude,
   notify: async (text) => {
@@ -110,14 +116,19 @@ const FOLLOW_GREETING = [
   "友だち追加ありがとうございます！",
   "上田AI工房です⚙️",
   "",
-  "🎁 ただいま「Googleビジネスプロフィール無料診断」を実施中です。",
-  "お店がGoogleマップ・Google検索でどれだけ力を発揮できているか、29項目でチェックして結果をお返しします。",
+  "🎁 ただいま「お店の手作業 自動化診断」（無料）を実施中です。",
+  "毎日の手作業を選ぶだけで、",
+  "・仕組みにすると、月に何時間へらせそうか",
+  "・作るとしたら、どんな形になるか",
+  "をお返しします。",
   "",
-  "使い方はかんたん。",
-  "お店の名前を「診断 ○○店」のように送ってください。",
-  "エリア名も添えると見つかりやすいです（例：診断 ○○食堂 難波）",
+  "質問はほとんど選ぶだけで、",
+  "作業1つなら4問、2つなら8問です（作業は3つまで）。",
+  "始める時は「診断」とだけ送ってください。",
   "",
-  "※本診断は最適化度の点検で、検索順位を保証するものではありません。",
+  "お店がGoogleマップでどう見えているかの診断も、",
+  "「診断 ○○店」と店名を付けて送ればお返しします。",
+  "※検索順位を保証するものではありません。",
 ].join("\n");
 
 // 「診断」だけ送られたときの案内
@@ -134,12 +145,12 @@ const PUBLIC_BASE_URL =
   process.env.PUBLIC_BASE_URL || "https://line-group-bot-c7gk.onrender.com";
 const FOLLOW_IMAGE_URL = `${PUBLIC_BASE_URL}/static/shindan-guide.png`;
 
-// followあいさつの3メッセージ（①挨拶 ②診断案内画像 ③流入元アンケート）
-// ※1回のreplyMessageで5件まで送れるので1通にまとめる
+// followあいさつ（①挨拶 ②流入元アンケート）
+// ※今の案内画像（shindan-guide.png）はMEO診断の説明なので、入口を作業診断にしたのに合わせて外した。
+//   作り直した画像ができたら、②の前に { type: "image", ... } を戻す（案のファイル 決まったこと6）
 export function buildFollowMessages() {
   return [
     { type: "text", text: FOLLOW_GREETING },
-    { type: "image", originalContentUrl: FOLLOW_IMAGE_URL, previewImageUrl: FOLLOW_IMAGE_URL },
     { type: "text", text: REFERRAL_QUESTION },
   ];
 }
@@ -214,11 +225,11 @@ async function handleDiagnose(event, userId, text) {
   let diagResult = null; // 成功時のみ入る（リード名簿用）
   try {
     diagResult = await runDiagnosis(storeName);
-    resultText = diagResult.summary;
+    resultText = `${diagResult.summary}\n\n${WORKDIAG_HINT}`;
   } catch (err) {
     console.error("[diagnose error]", err.message);
     resultText = err.message.includes("見つかりませんでした")
-      ? `「${storeName}」が見つかりませんでした🙏\nエリア名を添えて、もう一度送ってみてください（例：診断 ${storeName} 難波）`
+      ? `「${storeName}」が見つかりませんでした🙏\nエリア名を添えて、もう一度送ってみてください（例：診断 ${storeName} 難波）\n\n${WORKDIAG_HINT}`
       : "診断中にエラーが発生しました🙏 時間をおいてもう一度お試しください。";
   }
 
@@ -329,6 +340,7 @@ async function handleContactReceived(event, userId, text) {
           storeName: leadInfo.storeName,
           total: leadInfo.total,
           contactText: text,
+          workSummary: lastWorkSummary.get(userId),
         }) }],
       });
       console.log(`[consult notify] 社長へ通知済み user=${userId}`);
@@ -345,6 +357,70 @@ async function handleContactReceived(event, userId, text) {
     await appendHistory(userId, `個別-${displayName}`, "Bot", "Bot", CONSULT_THANKS);
   } catch (err) {
     console.error("[consult history error]", err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// お店の手作業 自動化診断（1:1トーク用・lib/workdiag.mjs）
+// 「診断」だけ（または「診断 シフト」など作業の言葉だけ）で始まる。選ぶボタンで答える。
+// ---------------------------------------------------------------------------
+const lastWorkSummary = new Map(); // userId -> 要約（相談の知らせに添える・再起動で消える）
+
+async function replyText(event, text) {
+  await client.replyMessage({ replyToken: event.replyToken, messages: [{ type: "text", text }] });
+}
+
+async function handleWorkdiagStart(event, userId) {
+  if (!consumeWorkdiagQuota(userId).ok) {
+    console.log(`[workdiag limit] user=${userId}`);
+    return replyText(event, WORKDIAG_LIMIT_TEXT);
+  }
+  // 連絡先待ちの人が診断を始めたら、連絡先待ちはやめる（答えが連絡先として取られないように）
+  clearAwaitingContact(userId);
+  const state = startWorkdiag(userId);
+  await client.replyMessage({ replyToken: event.replyToken, messages: [questionMessage(state)] });
+  console.log(`[workdiag] start user=${userId}`);
+}
+
+async function handleWorkdiagStep(event, userId, state, r) {
+  await client.replyMessage({ replyToken: event.replyToken, messages: r.messages });
+  if (!r.done) return;
+  clearWorkdiag(userId);
+  const summary = summarize(state);
+  lastWorkSummary.set(userId, summary);
+  console.log(`[workdiag] done user=${userId} tasks=${state.tasks.length} others=${state.others.length}`);
+
+  const profile = await client.getProfile(userId).catch(() => null);
+  const displayName = profile?.displayName || userId;
+
+  // 「その他」の一言は上田さんのLINEへ（文は上田さんだけが読む）
+  if (r.otherText && process.env.ADMIN_USER_ID) {
+    try {
+      await client.pushMessage({
+        to: process.env.ADMIN_USER_ID,
+        messages: [{ type: "text", text: [
+          "📝作業診断の「その他」が届きました",
+          `・お名前（LINE表示名）：${displayName}`,
+          `・作業：${r.otherText}`,
+          "・履歴：スプレッドシート「自動化診断リード」シート",
+        ].join("\n") }],
+      });
+    } catch (err) {
+      console.error("[workdiag other notify error]", err.message);
+    }
+  }
+
+  // 名簿に1行（失敗しても診断は成功扱い）
+  try {
+    await appendWorkLead({
+      displayName,
+      userId,
+      summary,
+      totalSaved: r.result ? r.result.totalSaved : "",
+      others: state.others,
+    });
+  } catch (err) {
+    console.error("[workdiag lead error]", err.message);
   }
 }
 
@@ -366,6 +442,22 @@ async function handleEvent(event) {
   const threadId = isGroup ? event.source.groupId : userId;
 
   console.log(`[message] ${isGroup ? "group" : "direct"}=${threadId} user=${userId} text="${text.slice(0, 50)}"`);
+
+  // 作業の診断・メニューから届く文（1:1トークのみ）。
+  // 連絡先待ちの判定より前に受ける（メニューを押した文が連絡先として取られないように）。
+  // 管理者スキップより前＝上田さん自身も実機で試せる
+  if (isDirect) {
+    const t = text.trim();
+    if (isWorkdiagStart(t)) return handleWorkdiagStart(event, userId);
+    const menuText = menuReply(t);
+    if (menuText) return replyText(event, menuText);
+    const wd = getWorkdiag(userId);
+    if (wd) {
+      const r = advance(wd, t);
+      if (!r.passThrough) return handleWorkdiagStep(event, userId, wd, r);
+      clearWorkdiag(userId); // 「相談」などは作業の診断をやめて通常の流れへ
+    }
+  }
 
   // 無料GBP診断（1:1トークのみ）。管理者スキップより前＝社長自身も実機テストできる
   if (isDirect && /^診断/.test(text.trim())) {
